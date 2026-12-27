@@ -16,6 +16,8 @@ use std::fs::{File, remove_file};
 use std::io;
 use std::process::{Command, exit};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use serde_json::Value;
 use anyhow::{Result, Context}; // For better error handling
 use uuid::Uuid; // For generating unique filenames
@@ -23,6 +25,29 @@ use log::{info, debug, error};
 
 /// Current rspawn version.
 pub const RSPAWN_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+static CRATES_IO_LAST_REQUEST: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+fn wait_for_crates_io_rate_limit() -> Result<()> {
+    let last_request = CRATES_IO_LAST_REQUEST
+        .get_or_init(|| Mutex::new(None));
+
+    let mut last_request = last_request
+        .lock()
+        .map_err(|e| anyhow::anyhow!("Failed to lock crates.io rate limiter: {e}"))?;
+
+    if let Some(last) = *last_request {
+        let min_interval = Duration::from_secs(1);
+
+        if let Some(remaining) = min_interval.checked_sub(last.elapsed()) {
+            std::thread::sleep(remaining);
+        }
+    }
+
+    *last_request = Some(Instant::now());
+
+    Ok(())
+}
 
 // Function to generate a unique lock file path with a UUID
 fn generate_lock_file_path() -> PathBuf {
@@ -53,6 +78,8 @@ fn create_lock_file(lock_file_path: &Path) -> io::Result<()> {
 }
 
 fn get_latest_version_from_crates_io(crate_name: &str) -> Result<String> {
+    // Respect crates.io API rate limit (1 request per second).
+    wait_for_crates_io_rate_limit()?;
     let url = format!("https://crates.io/api/v1/crates/{}/versions", crate_name);
     let user_agent = format!("rspawn/{RSPAWN_VERSION} (https://github.com/jgabaut/rspawn");
 
