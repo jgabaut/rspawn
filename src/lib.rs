@@ -11,17 +11,17 @@
  *  You should have received a copy of the GNU General Public License
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
+use anyhow::{Context, Result}; // For better error handling
+use log::{error, info};
+use serde_json::Value;
 use std::env;
-use std::fs::{File, remove_file};
+use std::fs::{remove_file, File};
 use std::io;
-use std::process::{Command, exit};
 use std::path::{Path, PathBuf};
+use std::process::{exit, Command};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use serde_json::Value;
-use anyhow::{Result, Context}; // For better error handling
 use uuid::Uuid; // For generating unique filenames
-use log::{info, debug, error};
 
 /// Current rspawn version.
 pub const RSPAWN_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -29,17 +29,16 @@ pub const RSPAWN_VERSION: &str = env!("CARGO_PKG_VERSION");
 static CRATES_IO_LAST_REQUEST: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 
 fn wait_for_crates_io_rate_limit() -> Result<()> {
-    let last_request = CRATES_IO_LAST_REQUEST
-        .get_or_init(|| Mutex::new(None));
+    let mutex = CRATES_IO_LAST_REQUEST.get_or_init(|| Mutex::new(None));
 
-    let mut last_request = last_request
+    let mut last_request = mutex
         .lock()
         .map_err(|e| anyhow::anyhow!("Failed to lock crates.io rate limiter: {e}"))?;
 
-    if let Some(last) = *last_request {
-        let min_interval = Duration::from_secs(1);
+    let interval = Duration::from_secs(1);
 
-        if let Some(remaining) = min_interval.checked_sub(last.elapsed()) {
+    if let Some(last) = *last_request {
+        if let Some(remaining) = interval.checked_sub(last.elapsed()) {
             std::thread::sleep(remaining);
         }
     }
@@ -77,44 +76,64 @@ fn create_lock_file(lock_file_path: &Path) -> io::Result<()> {
     File::create(lock_file_path).map(|_| ())
 }
 
-fn get_latest_version_from_crates_io(crate_name: &str) -> Result<String> {
-    // Respect crates.io API rate limit (1 request per second).
-    wait_for_crates_io_rate_limit()?;
-    let url = format!("https://crates.io/api/v1/crates/{}/versions", crate_name);
+fn get_highest_version_from_crates_io(crate_name: &str) -> Result<String> {
+    let base_url = format!("https://crates.io/api/v1/crates/{}/versions", crate_name);
     let user_agent = format!("rspawn/{RSPAWN_VERSION} (https://github.com/jgabaut/rspawn");
-
-    info!("Fetching latest version for {} from: {}", crate_name, url);
 
     // Create a client with a User-Agent header
     let client = reqwest::blocking::Client::new();
-    let response = client
-        .get(&url)
-        .header("User-Agent", user_agent)
-        .send()
-        .context("Failed to fetch from crates.io")?;
 
-    let status = response.status();
-    debug!("Response status: {}", status);
+    let mut next_page = Some("?per_page=100&sort=semver".to_string());
+    let mut highest_version: Option<semver::Version> = None;
+    while let Some(query) = next_page.take() {
+        let url = format!("{base_url}{query}");
+        info!("Fetching crate versions for {} from: {}", crate_name, url);
+        // Respect crates.io rate limit
+        wait_for_crates_io_rate_limit()?;
 
-    if !status.is_success() {
-        let error_msg = format!("Failed to fetch crate info: HTTP {}", status);
-        error!("{error_msg}");
-        return Err(anyhow::anyhow!("{error_msg}"));
+        let response = client
+            .get(&url)
+            .header("User-Agent", &user_agent)
+            .send()
+            .context("Failed to fetch from crates.io")?
+            .error_for_status()
+            .context("crates.io returned an unsuccessful status")?;
+
+        let json: Value = response
+            .json()
+            .context("Failed to parse crates.io response")?;
+        let versions = json["versions"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("Missing versions in response"))?;
+        for version in versions {
+            // Ignore yanked
+            if version["yanked"].as_bool().unwrap_or(false) {
+                continue;
+            }
+            let version_str = version["num"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("Invalid version entry"))?;
+            let parsed = semver::Version::parse(version_str).with_context(|| {
+                format!("Invalid SemVer version returned by crates.io: {version_str}")
+            })?;
+            // Ignore preleases
+            if !parsed.pre.is_empty() {
+                continue;
+            }
+            if highest_version
+                .as_ref()
+                .is_none_or(|current| parsed > *current)
+            {
+                highest_version = Some(parsed);
+            }
+        }
+
+        // Continue until meta.next_page is null
+        next_page = json["meta"]["next_page"].as_str().map(String::from);
     }
-
-    let body = response.text().context("Failed to read response body")?;
-    debug!("Response body: {}", body);
-
-    let json: Value = serde_json::from_str(&body).context("Failed to parse JSON response")?;
-    debug!("Parsed JSON: {:?}", json);
-
-    let latest_version = json["versions"]
-        .as_array()
-        .and_then(|versions| versions.first())
-        .and_then(|version| version["num"].as_str())
-        .ok_or_else(|| anyhow::anyhow!("Failed to get the latest version"))?;
-
-    Ok(latest_version.to_string())
+    highest_version
+        .map(|version| version.to_string())
+        .ok_or_else(|| anyhow::anyhow!("No non-yanked stable version found for crate {crate_name}"))
 }
 
 /// This function checks if the program is executed from the PATH or a full/relative path.
@@ -135,7 +154,10 @@ pub fn is_executed_from_path() -> bool {
         let exe_name = exe_name.to_string_lossy();
 
         // Loop through directories in the PATH
-        for dir in env::var("PATH").unwrap_or_else(|_| String::new()).split(':') {
+        for dir in env::var("PATH")
+            .unwrap_or_else(|_| String::new())
+            .split(':')
+        {
             let full_path = Path::new(&dir).join(&*exe_name);
             if full_path.exists() {
                 return true; // Executable is found in PATH
@@ -270,18 +292,22 @@ where
     /// * `Result<(), SomeError>` - A `Result` indicating whether the program was
     ///   successfully updated or if an error occurred.
     pub fn relaunch_program(self) -> Result<()> {
-
         let active_features = self.active_features.unwrap_or_default();
         #[allow(non_snake_case)]
         let check_if_executed_from_PATH = self.check_if_executed_from_PATH.unwrap_or(true);
 
-        let confirm_fn: Box<dyn FnMut(&str) -> bool> = if let Some(mut custom_confirm) = self.user_confirm {
-            Box::new(move |version| custom_confirm(version))
-        } else {
-            Box::new(default_user_confirm)
-        };
+        let confirm_fn: Box<dyn FnMut(&str) -> bool> =
+            if let Some(mut custom_confirm) = self.user_confirm {
+                Box::new(move |version| custom_confirm(version))
+            } else {
+                Box::new(default_user_confirm)
+            };
 
-        relaunch_program(Some(active_features), Some(confirm_fn), check_if_executed_from_PATH)
+        relaunch_program(
+            Some(active_features),
+            Some(confirm_fn),
+            check_if_executed_from_PATH,
+        )
     }
 }
 
@@ -311,8 +337,7 @@ where
 pub fn relaunch_program<F>(
     active_features: Option<Vec<String>>,
     user_confirm: Option<F>,
-    #[allow(non_snake_case)]
-    check_if_executed_from_PATH: bool
+    #[allow(non_snake_case)] check_if_executed_from_PATH: bool,
 ) -> Result<()>
 where
     F: FnMut(&str) -> bool + 'static,
@@ -322,40 +347,47 @@ where
 
     // Check if the lock file already exists
     if lock_file_path.exists() {
-        return Err(anyhow::anyhow!("Program is already relaunching; avoiding infinite loop.").into());
+        return Err(
+            anyhow::anyhow!("Program is already relaunching; avoiding infinite loop.").into(),
+        );
     }
 
     // Create the lock file to prevent future executions from relaunching
     create_lock_file(&lock_file_path).context("Failed to create lock file")?;
 
     // Create a LockFileGuard to ensure cleanup on exit
-    let _lock_guard = LockFileGuard {
-        lock_file_path,
-    };
+    let _lock_guard = LockFileGuard { lock_file_path };
 
     // Check if the program was executed from PATH
     if check_if_executed_from_PATH && !is_executed_from_path() {
-        return Err(anyhow::anyhow!("Program must be executed from PATH, not from a full or relative path.").into());
+        return Err(anyhow::anyhow!(
+            "Program must be executed from PATH, not from a full or relative path."
+        )
+        .into());
     }
 
     let crate_name = env!("CARGO_PKG_NAME").to_string();
-    // Get the latest version from crates.io
-    let latest_version = get_latest_version_from_crates_io(&crate_name).context("Failed to get latest version")?;
+    let highest_version =
+        get_highest_version_from_crates_io(&crate_name).context("Failed to get highest version")?;
 
     // Get the current version of the program
     let current_version = env!("CARGO_PKG_VERSION"); // This gets the version from Cargo.toml at build time
 
-    if latest_version != current_version {
+    let highest = semver::Version::parse(&highest_version)
+        .context("Invalid highest version from crates.io")?;
+    let current = semver::Version::parse(&current_version).context("Invalid current version")?;
+    if highest > current {
         // Determine the confirmation function
-        let mut confirm_fn: Box<dyn FnMut(&str) -> bool> = if let Some(mut custom_confirm) = user_confirm {
-            Box::new(move |version| custom_confirm(version))
-        } else {
-            Box::new(default_user_confirm)
-        };
+        let mut confirm_fn: Box<dyn FnMut(&str) -> bool> =
+            if let Some(mut custom_confirm) = user_confirm {
+                Box::new(move |version| custom_confirm(version))
+            } else {
+                Box::new(default_user_confirm)
+            };
 
         // Use the user-provided or default confirmation function
 
-        if confirm_fn(&latest_version) {
+        if confirm_fn(&highest_version) {
             // Install the new version (e.g., using cargo install or similar method)
             let mut install_command = {
                 let mut cmd = Command::new("cargo");
@@ -368,7 +400,8 @@ where
                 }
                 cmd // Return the fully configured `Command`
             };
-            let mut child = install_command.spawn()
+            let mut child = install_command
+                .spawn()
                 .context("Failed to run cargo install")?; // Install the crate
 
             // Wait for the install process to complete
@@ -383,7 +416,7 @@ where
             match child {
                 Ok(_) => {
                     exit(0); // Exit the old process immediately after launching the new one
-                },
+                }
                 Err(e) => {
                     return Err(anyhow::anyhow!("Failed to relaunch the program: {}", e).into());
                 }
@@ -400,10 +433,12 @@ where
 
 // Default confirmation function
 fn default_user_confirm(version: &str) -> bool {
-    println!("A new version {} is available. Would you like to install it? (y/n): ", version);
+    println!(
+        "A new version {} is available. Would you like to install it? (y/n): ",
+        version
+    );
 
     let mut response = String::new();
     io::stdin().read_line(&mut response).unwrap();
     response.trim().to_lowercase() == "y"
 }
-

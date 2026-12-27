@@ -18,7 +18,8 @@ crate-type = ["lib"]
 [dependencies]
 anyhow = "1.0.105"
 log = "0.4.35"
-reqwest = { version = "0.13.5", features = ["blocking"] }
+reqwest = { version = "0.13.5", features = ["blocking", "json"] }
+semver = "1.0.28"
 serde_json = "1.0.157"
 uuid = { version = "1.30.0", features = ["v4"] }
 

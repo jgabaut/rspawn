@@ -22,12 +22,14 @@ fn init_logger() {
 }
 
 fn main() {
-
     // Initialize the logger
     init_logger();
 
     let custom_confirm = |version: &str| {
-        println!("A new version {} is available. Would you like to install it? (yes/n): ", version);
+        println!(
+            "A new version {} is available. Would you like to install it? (yes/n): ",
+            version
+        );
 
         let mut response = String::new();
         io::stdin().read_line(&mut response).unwrap();
