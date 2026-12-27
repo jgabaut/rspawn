@@ -77,16 +77,42 @@ fn create_lock_file(lock_file_path: &Path) -> io::Result<()> {
 }
 
 pub fn get_highest_version_from_crates_io(crate_name: &str) -> Result<String> {
-    let base_url = format!("https://crates.io/api/v1/crates/{}/versions", crate_name);
+    let base_url = format!("https://crates.io/api/v1/crates/{}", crate_name);
+    let versions_url = format!("https://crates.io/api/v1/crates/{}/versions", crate_name);
     let user_agent = format!("rspawn/{RSPAWN_VERSION} (https://github.com/jgabaut/rspawn)");
 
     // Create a client with a User-Agent header
     let client = reqwest::blocking::Client::new();
 
+    wait_for_crates_io_rate_limit()?;
+
+    let response = client
+        .get(&base_url)
+        .header("User-Agent", &user_agent)
+        .send()
+        .context("Failed to fetch from crates.io")?
+        .error_for_status()
+        .context("crates.io returned an unsuccessful status")?;
+
+    let json: Value = response
+        .json()
+        .context("Failed to parse crates.io response")?;
+
+    let default_version = json["crate"]["default_version"]
+        .as_str()
+        .map(str::to_string);
+
+    let default_version_parsed = default_version
+        .as_deref()
+        .map(semver::Version::parse)
+        .transpose()
+        .context("Invalid default version returned by crates.io")?;
+
     let mut next_page = Some("?per_page=100&sort=semver".to_string());
     let mut highest_version: Option<semver::Version> = None;
+    let mut default_version_is_valid = false;
     while let Some(query) = next_page.take() {
-        let url = format!("{base_url}{query}");
+        let url = format!("{versions_url}{query}");
         info!("Fetching crate versions for {} from: {}", crate_name, url);
         // Respect crates.io rate limit
         wait_for_crates_io_rate_limit()?;
@@ -106,18 +132,21 @@ pub fn get_highest_version_from_crates_io(crate_name: &str) -> Result<String> {
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("Missing versions in response"))?;
         for version in versions {
-            // Ignore yanked
-            if version["yanked"].as_bool().unwrap_or(false) {
-                continue;
-            }
             let version_str = version["num"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("Invalid version entry"))?;
             let parsed = semver::Version::parse(version_str).with_context(|| {
                 format!("Invalid SemVer version returned by crates.io: {version_str}")
             })?;
-            // Ignore preleases
-            if !parsed.pre.is_empty() {
+
+            let yanked = version["yanked"].as_bool().unwrap_or(false);
+            // Verify default_version
+            if Some(&parsed) == default_version_parsed.as_ref() && !yanked && parsed.pre.is_empty()
+            {
+                default_version_is_valid = true;
+            }
+            // Ignore yanked versions and preleases
+            if yanked || !parsed.pre.is_empty() {
                 continue;
             }
             if highest_version
@@ -138,6 +167,9 @@ pub fn get_highest_version_from_crates_io(crate_name: &str) -> Result<String> {
             Some(Value::String(query)) => Some(query.clone()),
             _ => return Err(anyhow::anyhow!("Invalid meta.next_page")),
         };
+        if default_version_is_valid {
+            return Ok(default_version.unwrap());
+        }
     }
     highest_version
         .map(|version| version.to_string())
