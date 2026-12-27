@@ -208,6 +208,15 @@ where
     check_if_executed_from_PATH: Option<bool>,
 }
 
+impl<F> Default for RSpawn<F>
+where
+    F: FnMut(&str) -> bool + 'static,
+{
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<F> RSpawn<F>
 where
     F: FnMut(&str) -> bool + 'static,
@@ -355,9 +364,9 @@ where
 
     // Check if the lock file already exists
     if lock_file_path.exists() {
-        return Err(
-            anyhow::anyhow!("Program is already relaunching; avoiding infinite loop.").into(),
-        );
+        return Err(anyhow::anyhow!(
+            "Program is already relaunching; avoiding infinite loop."
+        ));
     }
 
     // Create the lock file to prevent future executions from relaunching
@@ -370,8 +379,7 @@ where
     if check_if_executed_from_PATH && !is_executed_from_path() {
         return Err(anyhow::anyhow!(
             "Program must be executed from PATH, not from a full or relative path."
-        )
-        .into());
+        ));
     }
 
     let crate_name = env!("CARGO_PKG_NAME").to_string();
@@ -383,7 +391,7 @@ where
 
     let highest = semver::Version::parse(&highest_version)
         .context("Invalid highest version from crates.io")?;
-    let current = semver::Version::parse(&current_version).context("Invalid current version")?;
+    let current = semver::Version::parse(current_version).context("Invalid current version")?;
     if highest > current {
         // Determine the confirmation function
         let mut confirm_fn: Box<dyn FnMut(&str) -> bool> =
@@ -426,7 +434,7 @@ where
                     exit(0); // Exit the old process immediately after launching the new one
                 }
                 Err(e) => {
-                    return Err(anyhow::anyhow!("Failed to relaunch the program: {}", e).into());
+                    return Err(anyhow::anyhow!("Failed to relaunch the program: {}", e));
                 }
             }
         } else {
