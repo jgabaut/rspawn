@@ -128,8 +128,16 @@ fn get_highest_version_from_crates_io(crate_name: &str) -> Result<String> {
             }
         }
 
+        let meta = json["meta"]
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("Missing pagination metadata"))?;
+
         // Continue until meta.next_page is null
-        next_page = json["meta"]["next_page"].as_str().map(String::from);
+        next_page = match meta.get("next_page") {
+            Some(Value::Null) => None,
+            Some(Value::String(query)) => Some(query.clone()),
+            _ => return Err(anyhow::anyhow!("Invalid meta.next_page")),
+        };
     }
     highest_version
         .map(|version| version.to_string())
