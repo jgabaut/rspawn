@@ -78,7 +78,7 @@ fn create_lock_file(lock_file_path: &Path) -> io::Result<()> {
 
 fn get_highest_version_from_crates_io(crate_name: &str) -> Result<String> {
     let base_url = format!("https://crates.io/api/v1/crates/{}/versions", crate_name);
-    let user_agent = format!("rspawn/{RSPAWN_VERSION} (https://github.com/jgabaut/rspawn");
+    let user_agent = format!("rspawn/{RSPAWN_VERSION} (https://github.com/jgabaut/rspawn)");
 
     // Create a client with a User-Agent header
     let client = reqwest::blocking::Client::new();
