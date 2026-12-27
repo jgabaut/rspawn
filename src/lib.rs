@@ -76,7 +76,7 @@ fn create_lock_file(lock_file_path: &Path) -> io::Result<()> {
     File::create(lock_file_path).map(|_| ())
 }
 
-fn get_highest_version_from_crates_io(crate_name: &str) -> Result<String> {
+pub fn get_highest_version_from_crates_io(crate_name: &str) -> Result<String> {
     let base_url = format!("https://crates.io/api/v1/crates/{}/versions", crate_name);
     let user_agent = format!("rspawn/{RSPAWN_VERSION} (https://github.com/jgabaut/rspawn)");
 
